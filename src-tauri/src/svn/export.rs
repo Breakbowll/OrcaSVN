@@ -4,7 +4,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -81,6 +81,7 @@ struct ExportPlan {
     files: Vec<PlannedFile>,
     deleted_files: Vec<PlannedDeletedFile>,
     directories: Vec<PlannedDirectory>,
+    directory_record: Option<PathBuf>,
 }
 
 pub async fn export_revision(
@@ -110,13 +111,9 @@ pub async fn export_revision(
     let staging = create_staging_directory(&parent)?;
     let _cleanup = StagingCleanup(staging.clone());
 
-    let files_root = staging.join("文件");
     if !plan.files.is_empty() {
         for file in &plan.files {
-            let destination = files_root.join(&file.content_path);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent).map_err(export_io_error)?;
-            }
+            let destination = staging.join(&file.content_path);
             export_file(
                 repository_root,
                 &file.repository_path,
@@ -127,10 +124,7 @@ pub async fn export_revision(
             .await?;
         }
         for file in &plan.files {
-            let record = files_root.join(&file.record_path);
-            if let Some(parent) = record.parent() {
-                fs::create_dir_all(parent).map_err(export_io_error)?;
-            }
+            let record = staging.join(&file.record_path);
             write_file_diff(
                 repository_root,
                 &file.repository_path,
@@ -143,12 +137,8 @@ pub async fn export_revision(
     }
 
     if !plan.deleted_files.is_empty() {
-        let deleted_root = staging.join("已删除文件");
         for file in &plan.deleted_files {
-            let record = deleted_root.join(&file.record_path);
-            if let Some(parent) = record.parent() {
-                fs::create_dir_all(parent).map_err(export_io_error)?;
-            }
+            let record = staging.join(&file.record_path);
             write_file_diff(
                 repository_root,
                 &file.repository_path,
@@ -160,9 +150,9 @@ pub async fn export_revision(
         }
     }
 
-    if !plan.directories.is_empty() {
-        let record = staging.join("目录变更.txt");
-        let directory_diff = staging.join(".directory-change.tmp");
+    if let Some(record_name) = &plan.directory_record {
+        let record = staging.join(record_name);
+        let directory_diff = create_temp_file(&staging, "directory-diff")?;
         for directory in &plan.directories {
             write_directory_diff(
                 repository_root,
@@ -207,8 +197,18 @@ pub async fn export_revision(
         fs::remove_file(directory_diff).map_err(export_io_error)?;
     }
 
+    for file in &plan.files {
+        normalize_record_file(&staging.join(&file.record_path))?;
+    }
+    for file in &plan.deleted_files {
+        normalize_record_file(&staging.join(&file.record_path))?;
+    }
+    if let Some(record_name) = &plan.directory_record {
+        normalize_record_file(&staging.join(record_name))?;
+    }
+
     let destination = publish_directory(&staging, &parent, &folder_name)?;
-    Ok(destination.to_string_lossy().into_owned())
+    Ok(crate::strip_verbatim_prefix(&destination.to_string_lossy()))
 }
 
 async fn fetch_changed_paths(
@@ -323,13 +323,16 @@ fn build_export_plan(changes: CollectedChanges) -> Result<ExportPlan, SvnError> 
     let mut present = Vec::new();
     for repository_path in &changes.target_files {
         let relative = relative_repository_path(repository_path)?;
-        occupied.reserve_file(&relative)?;
-        present.push((repository_path.clone(), relative));
+        let file_name = relative.file_name().ok_or_else(|| {
+            SvnError::InvalidArguments(format!("无效的导出文件：{repository_path}"))
+        })?;
+        let content_path = occupied.unique_file(Path::new(file_name))?;
+        present.push((repository_path.clone(), content_path));
     }
 
     let mut files = Vec::with_capacity(present.len());
     for (repository_path, content_path) in present {
-        let record_path = occupied.unique_record_path(&append_txt(&content_path))?;
+        let record_path = occupied.unique_file(&append_txt(&content_path))?;
         files.push(PlannedFile {
             repository_path,
             content_path,
@@ -337,7 +340,7 @@ fn build_export_plan(changes: CollectedChanges) -> Result<ExportPlan, SvnError> 
         });
     }
 
-    let mut deleted_paths: Vec<(String, PathBuf)> = changes
+    let deleted_paths: Vec<(String, PathBuf)> = changes
         .previous_files
         .iter()
         .filter(|path| !changes.target_files.contains(*path))
@@ -346,18 +349,12 @@ fn build_export_plan(changes: CollectedChanges) -> Result<ExportPlan, SvnError> 
             Ok((path.clone(), relative))
         })
         .collect::<Result<_, SvnError>>()?;
-    deleted_paths.sort_by(|left, right| {
-        right
-            .1
-            .components()
-            .count()
-            .cmp(&left.1.components().count())
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    let mut deleted_tree = PathTree::default();
     let mut deleted_files = Vec::with_capacity(deleted_paths.len());
     for (repository_path, relative) in deleted_paths {
-        let record_path = deleted_tree.unique_record_path(&append_txt(&relative))?;
+        let file_name = relative.file_name().ok_or_else(|| {
+            SvnError::InvalidArguments(format!("无效的导出文件：{repository_path}"))
+        })?;
+        let record_path = occupied.unique_file(&append_txt(Path::new(file_name)))?;
         deleted_files.push(PlannedDeletedFile {
             repository_path,
             record_path,
@@ -380,11 +377,17 @@ fn build_export_plan(changes: CollectedChanges) -> Result<ExportPlan, SvnError> 
         }
     }
     directories.sort_by(|left, right| left.repository_path.cmp(&right.repository_path));
+    let directory_record = if directories.is_empty() {
+        None
+    } else {
+        Some(occupied.unique_file(Path::new("目录变更.txt"))?)
+    };
 
     Ok(ExportPlan {
         files,
         deleted_files,
         directories,
+        directory_record,
     })
 }
 
@@ -763,18 +766,7 @@ struct PathTree {
 }
 
 impl PathTree {
-    fn reserve_file(&mut self, path: &Path) -> Result<(), SvnError> {
-        if !self.available(path) {
-            return Err(SvnError::CommandFailed(format!(
-                "导出路径发生冲突：{}",
-                path.display()
-            )));
-        }
-        self.insert_file(path);
-        Ok(())
-    }
-
-    fn unique_record_path(&mut self, desired: &Path) -> Result<PathBuf, SvnError> {
+    fn unique_file(&mut self, desired: &Path) -> Result<PathBuf, SvnError> {
         for suffix in 1..10_000 {
             let candidate = if suffix == 1 {
                 desired.to_path_buf()
@@ -787,7 +779,7 @@ impl PathTree {
             }
         }
         Err(SvnError::CommandFailed(format!(
-            "无法为变更记录分配文件名：{}",
+            "无法为导出文件分配名称：{}",
             desired.display()
         )))
     }
@@ -829,6 +821,75 @@ fn numbered_record_path(path: &Path, suffix: usize) -> PathBuf {
     } else {
         parent.join(format!("{stem} ({suffix}).{extension}"))
     }
+}
+
+fn create_temp_file(directory: &Path, label: &str) -> Result<PathBuf, SvnError> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0..1000 {
+        let path = directory.join(format!(
+            ".orcasvn-{label}-{}-{timestamp}-{attempt}",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(export_io_error(error)),
+        }
+    }
+    Err(SvnError::CommandFailed("无法创建导出临时文件".to_string()))
+}
+
+fn normalize_record_file(path: &Path) -> Result<(), SvnError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| SvnError::InvalidArguments("变更记录没有父目录".to_string()))?;
+    let temporary = create_temp_file(parent, "normalize")?;
+    normalize_line_endings(path, &temporary)?;
+    fs::copy(&temporary, path).map_err(export_io_error)?;
+    fs::remove_file(temporary).map_err(export_io_error)?;
+    Ok(())
+}
+
+fn normalize_line_endings(source: &Path, destination: &Path) -> Result<(), SvnError> {
+    let mut input = fs::File::open(source).map_err(export_io_error)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(destination)
+        .map_err(export_io_error)?;
+    let newline: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };
+    let mut buffer = [0u8; 64 * 1024];
+    let mut pending_cr = false;
+
+    loop {
+        let count = input.read(&mut buffer).map_err(export_io_error)?;
+        if count == 0 {
+            break;
+        }
+        let mut normalized = Vec::with_capacity(count + 8);
+        for &byte in &buffer[..count] {
+            if pending_cr {
+                normalized.extend_from_slice(newline);
+                pending_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => pending_cr = true,
+                b'\n' => normalized.extend_from_slice(newline),
+                _ => normalized.push(byte),
+            }
+        }
+        output.write_all(&normalized).map_err(export_io_error)?;
+    }
+    if pending_cr {
+        output.write_all(newline).map_err(export_io_error)?;
+    }
+    output.flush().map_err(export_io_error)
 }
 
 fn create_staging_directory(parent: &Path) -> Result<PathBuf, SvnError> {
@@ -967,34 +1028,60 @@ mod tests {
             ..CollectedChanges::default()
         };
         let plan = build_export_plan(changes).unwrap();
-        assert_eq!(
-            plan.files[0].record_path,
-            PathBuf::from("src/app.ts (2).txt")
-        );
-        assert_eq!(
-            plan.files[1].record_path,
-            PathBuf::from("src/app.ts.txt.txt")
-        );
+        assert_eq!(plan.files[0].content_path, PathBuf::from("app.ts"));
+        assert_eq!(plan.files[0].record_path, PathBuf::from("app.ts (2).txt"));
+        assert_eq!(plan.files[1].content_path, PathBuf::from("app.ts.txt"));
+        assert_eq!(plan.files[1].record_path, PathBuf::from("app.ts.txt.txt"));
     }
 
     #[test]
-    fn deleted_records_handle_file_and_directory_name_collisions() {
+    fn duplicate_basenames_are_flattened_without_overwriting() {
         let changes = CollectedChanges {
-            previous_files: BTreeSet::from(["/old".to_string(), "/old.txt/inside".to_string()]),
+            target_files: BTreeSet::from([
+                "/a/readme.txt".to_string(),
+                "/b/readme.txt".to_string(),
+            ]),
             ..CollectedChanges::default()
         };
         let plan = build_export_plan(changes).unwrap();
         let names: BTreeSet<_> = plan
-            .deleted_files
+            .files
             .iter()
-            .map(|file| file.record_path.clone())
+            .map(|file| file.content_path.clone())
             .collect();
         assert_eq!(
             names,
-            BTreeSet::from([
-                PathBuf::from("old.txt/inside.txt"),
-                PathBuf::from("old (2).txt"),
-            ])
+            BTreeSet::from([PathBuf::from("readme.txt"), PathBuf::from("readme (2).txt"),])
+        );
+    }
+
+    #[test]
+    fn deleted_records_share_the_flat_file_namespace() {
+        let changes = CollectedChanges {
+            target_files: BTreeSet::from(["/src/readme.txt".to_string()]),
+            previous_files: BTreeSet::from(["/old/readme.txt".to_string()]),
+            ..CollectedChanges::default()
+        };
+        let plan = build_export_plan(changes).unwrap();
+        assert_eq!(plan.files[0].content_path, PathBuf::from("readme.txt"));
+        assert_eq!(plan.files[0].record_path, PathBuf::from("readme.txt.txt"));
+        assert_eq!(
+            plan.deleted_files[0].record_path,
+            PathBuf::from("readme.txt (2).txt")
+        );
+    }
+
+    #[test]
+    fn directory_record_avoids_flat_file_name_collisions() {
+        let changes = CollectedChanges {
+            target_files: BTreeSet::from(["/目录变更.txt".to_string()]),
+            target_directories: BTreeSet::from(["/empty".to_string()]),
+            ..CollectedChanges::default()
+        };
+        let plan = build_export_plan(changes).unwrap();
+        assert_eq!(
+            plan.directory_record.as_deref(),
+            Some(Path::new("目录变更 (2).txt"))
         );
     }
 
@@ -1038,6 +1125,33 @@ mod tests {
             "new"
         );
         let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn normalizes_mixed_line_endings_without_reencoding() {
+        let directory = std::env::temp_dir().join(format!(
+            "orcasvn-normalize-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source");
+        let destination = directory.join("destination");
+        fs::write(&source, b"one\r\ntwo\nthree\rfour\xff").unwrap();
+        fs::write(&destination, []).unwrap();
+
+        normalize_line_endings(&source, &destination).unwrap();
+
+        let expected = if cfg!(windows) {
+            b"one\r\ntwo\r\nthree\r\nfour\xff".as_slice()
+        } else {
+            b"one\ntwo\nthree\nfour\xff".as_slice()
+        };
+        assert_eq!(fs::read(&destination).unwrap().as_slice(), expected);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[cfg(unix)]
@@ -1146,8 +1260,8 @@ mod tests {
             &root,
         );
         let parent = root.join("exports");
-        fs::create_dir_all(parent.join("r2_详细变更记录")).unwrap();
-        fs::write(parent.join("r2_详细变更记录").join("keep.txt"), "existing").unwrap();
+        fs::create_dir_all(parent.join("r2")).unwrap();
+        fs::write(parent.join("r2").join("keep.txt"), "existing").unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1158,48 +1272,44 @@ mod tests {
                 working_copy.to_str().unwrap(),
                 2,
                 parent.to_str().unwrap(),
-                "r2_详细变更记录",
+                "r2",
             ))
             .unwrap();
         let exported = PathBuf::from(exported);
 
+        assert_eq!(exported.file_name().unwrap().to_string_lossy(), "r2 (2)");
+        assert!(fs::read_dir(&exported).unwrap().all(|entry| entry
+            .unwrap()
+            .file_type()
+            .unwrap()
+            .is_file()));
         assert_eq!(
-            exported.file_name().unwrap().to_string_lossy(),
-            "r2_详细变更记录 (2)"
-        );
-        assert_eq!(
-            fs::read(exported.join("文件/src/keep.txt"))
-                .unwrap()
-                .as_slice(),
+            fs::read(exported.join("keep (2).txt")).unwrap().as_slice(),
             b"changed\n"
         );
-        assert!(fs::read_to_string(exported.join("文件/src/keep.txt.txt"))
+        assert!(fs::read_to_string(exported.join("keep (2).txt.txt"))
             .unwrap()
             .contains("changed"));
         assert_eq!(
-            fs::read(exported.join("文件/copied/keep.txt"))
-                .unwrap()
-                .as_slice(),
+            fs::read(exported.join("keep.txt")).unwrap().as_slice(),
             b"base\n"
         );
-        let copied_record = fs::read_to_string(exported.join("文件/copied/keep.txt.txt")).unwrap();
+        let copied_record = fs::read_to_string(exported.join("keep.txt.txt")).unwrap();
         assert!(copied_record.contains("nonexistent"));
         assert!(copied_record.contains("+base"));
-        assert!(!exported.join("文件/gone.txt").exists());
-        assert!(fs::read_to_string(exported.join("已删除文件/gone.txt.txt"))
+        assert!(!exported.join("gone.txt").exists());
+        assert!(fs::read_to_string(exported.join("gone.txt.txt"))
             .unwrap()
             .contains("-delete"));
-        assert!(!exported.join("文件/old-dir/inside.txt").exists());
-        assert!(
-            fs::read_to_string(exported.join("已删除文件/old-dir/inside.txt.txt"))
-                .unwrap()
-                .contains("-inside")
-        );
+        assert!(!exported.join("inside.txt").exists());
+        assert!(fs::read_to_string(exported.join("inside.txt.txt"))
+            .unwrap()
+            .contains("-inside"));
         assert_eq!(
-            fs::read(exported.join("文件/bin.dat")).unwrap().as_slice(),
+            fs::read(exported.join("bin.dat")).unwrap().as_slice(),
             &[0xfe, 0x00, 0x02]
         );
-        assert!(fs::read_to_string(exported.join("文件/bin.dat.txt"))
+        assert!(fs::read_to_string(exported.join("bin.dat.txt"))
             .unwrap()
             .contains("bin.dat"));
         let directory_record = fs::read_to_string(exported.join("目录变更.txt")).unwrap();
@@ -1224,7 +1334,7 @@ mod tests {
         assert_eq!(revision_after, revision_before);
         assert_eq!(status_after, status_before);
         assert_eq!(
-            fs::read_to_string(parent.join("r2_详细变更记录/keep.txt")).unwrap(),
+            fs::read_to_string(parent.join("r2/keep.txt")).unwrap(),
             "existing"
         );
     }

@@ -96,13 +96,14 @@ pub async fn export_revision(
     let parent = validate_parent_directory(parent_directory)?;
     let workspace_info = info(workspace_path).await?;
     let repository_root = workspace_info.repository_root.trim_end_matches('/');
+    let workspace_url = workspace_info.url.trim_end_matches('/');
     if repository_root.is_empty() {
         return Err(SvnError::InvalidArguments(
             "无法确定当前工作区的仓库地址".to_string(),
         ));
     }
 
-    let changed_paths = fetch_changed_paths(repository_root, revision, workspace_path).await?;
+    let changed_paths = fetch_changed_paths(workspace_url, revision, workspace_path).await?;
     let collected =
         collect_changes(repository_root, workspace_path, revision, &changed_paths).await?;
     let plan = build_export_plan(collected)?;
@@ -211,11 +212,11 @@ pub async fn export_revision(
 }
 
 async fn fetch_changed_paths(
-    repository_root: &str,
+    workspace_url: &str,
     revision: u64,
     workspace_path: &str,
 ) -> Result<Vec<ChangedPath>, SvnError> {
-    let target = revision_url(repository_root, "/", revision)?;
+    let target = revision_log_target(workspace_url, revision)?;
     let args = vec![
         "log".to_string(),
         "--xml".to_string(),
@@ -626,6 +627,16 @@ fn revision_url(
     })
 }
 
+fn revision_log_target(workspace_url: &str, revision: u64) -> Result<String, SvnError> {
+    let workspace_url = workspace_url.trim_end_matches('/');
+    if workspace_url.is_empty() {
+        return Err(SvnError::InvalidArguments(
+            "无法确定当前工作区的仓库地址".to_string(),
+        ));
+    }
+    Ok(format!("{workspace_url}@{revision}"))
+}
+
 fn percent_encode_path(path: &str) -> String {
     let mut encoded = String::new();
     for &byte in path.as_bytes() {
@@ -935,6 +946,14 @@ mod tests {
         assert_eq!(
             revision_url("https://example.test/repo", "/项目/a b#c@d%25.txt", 7).unwrap(),
             "https://example.test/repo/%E9%A1%B9%E7%9B%AE/a%20b%23c%40d%2525.txt@7"
+        );
+    }
+
+    #[test]
+    fn logs_against_the_accessible_workspace_url() {
+        assert_eq!(
+            revision_log_target("https://example.test/repo/project/", 12).unwrap(),
+            "https://example.test/repo/project@12"
         );
     }
 

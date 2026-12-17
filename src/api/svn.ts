@@ -49,6 +49,20 @@ export async function svnLog(
   return invoke<SvnLogEntry[]>('svn_log', { path, limit, startRev, endRev, keyword, author, dateFrom, dateTo })
 }
 
+export async function svnExportRevision(
+  workspacePath: string,
+  revision: number,
+  parentDirectory: string,
+  folderName: string
+): Promise<string> {
+  return invoke<string>('svn_export_revision', {
+    workspacePath,
+    revision,
+    parentDirectory,
+    folderName,
+  })
+}
+
 export async function svnIncomingLog(
   path: string,
   limit: number,

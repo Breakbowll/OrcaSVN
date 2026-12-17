@@ -224,8 +224,61 @@
         </div>
         
         <template #footer>
+          <el-button @click="openExportDialog">
+            {{ $t('log.export') }}
+          </el-button>
           <el-button @click="dialogVisible = false">
             {{ $t('common.close') }}
+          </el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog
+        v-model="exportDialogVisible"
+        :title="$t('log.exportTitle')"
+        width="min(560px, calc(100vw - 32px))"
+        append-to-body
+        :close-on-click-modal="false"
+        :close-on-press-escape="!exporting"
+        :show-close="!exporting"
+        :before-close="beforeExportClose"
+      >
+        <div class="export-form">
+          <div class="export-field">
+            <span>{{ $t('log.exportFolderName') }}</span>
+            <el-input
+              v-model="exportName"
+              :disabled="exporting"
+              maxlength="120"
+              @keyup.enter="doExport"
+            />
+          </div>
+          <div class="export-field">
+            <span>{{ $t('log.exportLocation') }}</span>
+            <div class="export-location">
+              <el-input
+                v-model="exportLocation"
+                readonly
+                :placeholder="$t('log.exportLocationPlaceholder')"
+              />
+              <el-button :disabled="exporting" @click="selectExportLocation">
+                {{ $t('log.exportChangeLocation') }}
+              </el-button>
+            </div>
+          </div>
+        </div>
+
+        <template #footer>
+          <el-button :disabled="exporting" @click="exportDialogVisible = false">
+            {{ $t('common.cancel') }}
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="exporting"
+            :disabled="!exportName.trim() || !exportLocation"
+            @click="doExport"
+          >
+            {{ exporting ? $t('log.exporting') : $t('log.export') }}
           </el-button>
         </template>
       </el-dialog>
@@ -236,11 +289,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { svnCurrentUser, svnLog } from '@/api/svn'
+import { svnCurrentUser, svnExportRevision, svnLog } from '@/api/svn'
 import type { SvnLogEntry, SvnLogPath } from '@/types'
 import { useI18n } from 'vue-i18n'
 import { useWorkspace } from '@/composables/useWorkspace'
 import { useRouter } from 'vue-router'
+import { open } from '@tauri-apps/plugin-dialog'
+import { desktopDir, homeDir } from '@tauri-apps/api/path'
+import { ElMessage } from 'element-plus'
 
 const { t, locale } = useI18n()
 const router = useRouter()
@@ -259,6 +315,10 @@ const FILTER_RELOAD_DELAY_MS = 250
 let filterReloadTimer: number | undefined
 const dialogVisible = ref(false)
 const selectedLog = ref<SvnLogEntry | null>(null)
+const exportDialogVisible = ref(false)
+const exporting = ref(false)
+const exportName = ref('')
+const exportLocation = ref('')
 const LOG_CACHE_TTL_MS = 5 * 60 * 1000
 const LOG_CACHE_KEY_VERSION = 'v4'
 const DEFAULT_LOG_PAGE_SIZE = 20
@@ -561,6 +621,71 @@ const openChangedPathDiff = (row: SvnLogPath) => {
 const onDialogClose = () => {
   if (!preserveLogSelection) {
     sessionStorage.removeItem('orca_log_selection')
+  }
+}
+
+const openExportDialog = async () => {
+  if (!selectedLog.value) return
+  exportName.value = `r${selectedLog.value.revision}_详细变更记录`
+  exportLocation.value = ''
+  exportDialogVisible.value = true
+  try {
+    exportLocation.value = await desktopDir()
+  } catch {
+    try {
+      exportLocation.value = await homeDir()
+    } catch {
+      exportLocation.value = ''
+    }
+  }
+}
+
+const selectExportLocation = async () => {
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: t('log.selectExportLocation'),
+    defaultPath: exportLocation.value || undefined,
+  })
+  if (typeof selected === 'string') {
+    exportLocation.value = selected
+  }
+}
+
+const beforeExportClose = (done: () => void) => {
+  if (!exporting.value) done()
+}
+
+const doExport = async () => {
+  if (!selectedLog.value || !workspaceStore.currentPath || exporting.value) return
+  const folderName = exportName.value.trim()
+  if (!folderName) {
+    ElMessage.warning(t('log.exportNameRequired'))
+    return
+  }
+  if (!exportLocation.value) {
+    ElMessage.warning(t('log.exportLocationRequired'))
+    return
+  }
+
+  exporting.value = true
+  try {
+    const path = await svnExportRevision(
+      workspaceStore.currentPath,
+      selectedLog.value.revision,
+      exportLocation.value,
+      folderName,
+    )
+    ElMessage.success({
+      message: t('log.exportSucceeded', { path }),
+      duration: 6000,
+      showClose: true,
+    })
+    exportDialogVisible.value = false
+  } catch (error) {
+    ElMessage.error(`${t('log.exportFailed')}：${String(error)}`)
+  } finally {
+    exporting.value = false
   }
 }
 
@@ -947,6 +1072,28 @@ onUnmounted(() => {
 .file-path {
   font-family: var(--app-font-family-mono);
   font-size: var(--app-font-size-label);
+}
+
+.export-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-spacing-lg);
+}
+
+.export-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-spacing-sm);
+  color: var(--el-text-color-primary);
+}
+
+.export-location {
+  display: flex;
+  gap: var(--app-spacing-sm);
+}
+
+.export-location .el-input {
+  min-width: 0;
 }
 
 @media (max-width: 860px) {

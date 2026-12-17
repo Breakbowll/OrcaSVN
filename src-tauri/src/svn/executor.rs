@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -26,6 +27,49 @@ pub enum SvnError {
 pub async fn execute_svn(args: &[&str], path: Option<&str>) -> Result<String, SvnError> {
     let executable = current_svn_executable()?;
     execute_svn_inner(executable, args, path).await
+}
+
+pub(super) async fn execute_svn_to_file(
+    args: &[&str],
+    path: Option<&str>,
+    destination: &Path,
+) -> Result<(), SvnError> {
+    let executable = current_svn_executable()?;
+    execute_svn_to_file_inner(executable, args, path, destination).await
+}
+
+async fn execute_svn_to_file_inner(
+    executable: PathBuf,
+    args: &[&str],
+    path: Option<&str>,
+    destination: &Path,
+) -> Result<(), SvnError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(destination)
+        .map_err(|error| SvnError::CommandFailed(format!("无法创建导出记录：{error}")))?;
+    let (mut cmd, _) = prepare_svn_command(executable, args, path).await?;
+    cmd.stdout(Stdio::from(file));
+    let child = cmd.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SvnError::SvnNotFound
+        } else {
+            SvnError::CommandFailed(error.to_string())
+        }
+    })?;
+    let output = timeout(SVN_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| SvnError::Timeout)?
+        .map_err(|error| SvnError::CommandFailed(error.to_string()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(SvnError::CommandFailed(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
 }
 
 pub async fn configure_svn_executable(executable: Option<&str>) -> Result<String, SvnError> {
@@ -75,6 +119,24 @@ async fn execute_svn_inner(
     args: &[&str],
     path: Option<&str>,
 ) -> Result<String, SvnError> {
+    let (mut cmd, executable) = prepare_svn_command(executable, args, path).await?;
+    let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = collect_command_output(&mut cmd, SVN_TIMEOUT).await?;
+    if output.trim().is_empty() && always_prints_output(&args_vec) {
+        return Err(SvnError::CommandFailed(format!(
+            "SVN 命令成功退出但没有任何输出：svn {}\n{} 的输出未能送达 OrcaSVN，可能是透明加密或数据防泄漏软件的进程策略所致。请联系管理员，将 OrcaSVN 及其启动的 SVN 程序加入策略。",
+            args_vec.join(" "),
+            executable.display()
+        )));
+    }
+    Ok(output)
+}
+
+async fn prepare_svn_command(
+    executable: PathBuf,
+    args: &[&str],
+    path: Option<&str>,
+) -> Result<(Command, PathBuf), SvnError> {
     #[cfg(windows)]
     let executable = {
         let bundled = super::windows_runtime::executable()?;
@@ -119,16 +181,7 @@ async fn execute_svn_inner(
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-
-    let output = collect_command_output(&mut cmd, SVN_TIMEOUT).await?;
-    if output.trim().is_empty() && always_prints_output(&args_vec) {
-        return Err(SvnError::CommandFailed(format!(
-            "SVN 命令成功退出但没有任何输出：svn {}\n{} 的输出未能送达 OrcaSVN，可能是透明加密或数据防泄漏软件的进程策略所致。请联系管理员，将 OrcaSVN 及其启动的 SVN 程序加入策略。",
-            args_vec.join(" "),
-            executable.display()
-        )));
-    }
-    Ok(output)
+    Ok((cmd, executable))
 }
 
 /// Commands whose successful output is never empty. With some transparent
@@ -253,6 +306,42 @@ mod tests {
             "--show-item",
             "revision"
         ])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_output_file_preserves_raw_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "orcasvn-raw-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let fake = directory.join("svn");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '\\377\\000ABC'\n").unwrap();
+        let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake, permissions).unwrap();
+        let destination = directory.join("record.txt");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime
+            .block_on(execute_svn_to_file_inner(
+                fake,
+                &["diff"],
+                None,
+                &destination,
+            ))
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"\xff\0ABC");
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     // A stand-in for the affected Windows behaviour: exit 0 with no stdout.

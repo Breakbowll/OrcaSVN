@@ -15,6 +15,9 @@ function harness(fetch) {
     'vue-i18n': { useI18n: () => ({ t: key => key, locale: vue.ref('en-US') }) },
     '@/composables/useWorkspace': { useWorkspace: () => ({}) },
     'vue-router': { useRouter: () => ({}) },
+    '@tauri-apps/plugin-dialog': { open: async () => null },
+    '@tauri-apps/api/path': { desktopDir: async () => '', homeDir: async () => '' },
+    'element-plus': { ElMessage: { success() {}, warning() {}, error() {} } },
   }
   const script = fs.readFileSync('src/views/LogView.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const context = { exports: {}, require: name => { assert.ok(name in mocks, name); return mocks[name] } }

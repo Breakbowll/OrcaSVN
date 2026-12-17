@@ -622,6 +622,18 @@ async fn svn_log(
 }
 
 #[tauri::command]
+async fn svn_export_revision(
+    workspace_path: String,
+    revision: u64,
+    parent_directory: String,
+    folder_name: String,
+) -> Result<String, String> {
+    svn::export_revision(&workspace_path, revision, &parent_directory, &folder_name)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn svn_incoming_log(
     path: String,
     limit: Option<u32>,
@@ -863,6 +875,7 @@ fn main() {
             svn_status,
             workspace_latest_modified,
             svn_log,
+            svn_export_revision,
             svn_incoming_log,
             svn_current_user,
             svn_info,

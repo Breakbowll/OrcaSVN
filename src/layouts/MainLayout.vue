@@ -2,7 +2,7 @@
   <div class="fork-shell">
     <header class="fork-toolbar">
       <div class="toolbar-group">
-        <button class="brand-button" aria-label="OrcaSVN 1217修改版" @click="navigateTo('workspace')">
+        <button class="brand-button" aria-label="OrcaSVN" @click="navigateTo('workspace')">
           <span class="brand-mark">
             <svg viewBox="0 0 512 512" aria-hidden="true">
               <path d="M91 297C132 217 214 170 345 166C322 187 309 211 306 237C347 241 385 258 420 289C358 288 315 305 288 340C221 361 155 347 91 297Z" />
@@ -14,7 +14,6 @@
             </svg>
           </span>
           <span class="brand-name">OrcaSVN</span>
-          <span class="build-badge">1217修改版</span>
         </button>
         <span class="toolbar-divider"></span>
         <button
@@ -322,17 +321,6 @@ onUnmounted(() => {
   font-size: 15px;
   font-weight: 700;
   letter-spacing: -.01em;
-}
-
-.build-badge {
-  padding: 2px 7px;
-  border-radius: var(--app-radius-full);
-  color: var(--md-sys-color-on-primary-container);
-  background: var(--md-sys-color-primary-container);
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1.5;
-  white-space: nowrap;
 }
 
 :global(.theme-dark .fork-toolbar .brand-button),
